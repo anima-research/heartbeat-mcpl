@@ -59,8 +59,8 @@ function canonicalPath(path: string): string {
 
 export type FileWakeFailure = 'refused' | 'transport' | 'timeout';
 
-// What is known about delivery for each failed outcome. Only a refusal (or a push
-// that was never sent) is known not to have been delivered.
+// What is known about delivery for each failed outcome. Only a refusal (including a
+// JSON-RPC error answer) or a push that was never sent is known not delivered.
 const FAILURE_TEXT: Record<FileWakeFailure, string> = {
   refused: 'NOT pushed (refused or not sent)',
   timeout: 'push unanswered (timed out); delivery unknown, so a retry may deliver it twice',

@@ -717,14 +717,14 @@ test('failure summaries dedup by basename and outcome class and reset after abse
   assert.equal(logs.length, 6, 'success resets all classes');
 });
 
-test('a refusal followed by transport failures logs the new outcome and every transport diagnostic without host refusal text', async (t) => {
+test('a JSON-RPC error answer is logged as a refusal, with every error diagnostic and no host text', async (t) => {
   useClock(t);
   const dir = directory(t);
   writeFileSync(join(dir, 'note'), 'private body');
   let refuse = true;
   const h = await serverInProcess(t, () => refuse
     ? { result: { accepted: false, reason: 'private refusal' } }
-    : { error: [-32000, 'transport exploded: private body\nprivate error detail'] }, { fileWake: config(dir) });
+    : { error: [-32000, 'host exploded: private body\nprivate error detail'] }, { fileWake: config(dir) });
   await h.logged('filewake "note": NOT pushed (refused or not sent); file left in place');
   const refusedLog = h.stderr();
   await h.advance(5000);
@@ -732,13 +732,13 @@ test('a refusal followed by transport failures logs the new outcome and every tr
   refuse = false;
   await h.advance(5000);
   await h.logged('push failed (filewake): the push failed (RpcError, code -32000); error message omitted');
-  await h.logged('filewake "note": push failed in transport; delivery unknown, so a retry may deliver it twice; file left in place');
-  assert.equal((h.stderr().match(/filewake "note": /g) ?? []).length, 2);
   await h.advance(5000);
   await turns();
   assert.equal((h.stderr().match(/push failed \(filewake\): the push failed \(RpcError, code -32000\); error message omitted/g) ?? []).length, 2);
-  assert.equal((h.stderr().match(/filewake "note": /g) ?? []).length, 2);
-  assert.doesNotMatch(h.stderr(), /private body|private refusal|transport exploded|private error detail/);
+  assert.equal((h.stderr().match(/filewake "note": /g) ?? []).length, 1, 'an error answer is the same outcome class as a refusal');
+  assert.doesNotMatch(h.stderr(), /delivery unknown/, 'the host answered, so delivery is known');
+  assert.ok(existsSync(join(dir, 'note')), 'file left in place');
+  assert.doesNotMatch(h.stderr(), /private body|private refusal|host exploded|private error detail/);
 });
 
 test('a leading UTF-8 BOM is stripped before the character cap, including a one-emoji budget', async (t) => {
