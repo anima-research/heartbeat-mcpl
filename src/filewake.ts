@@ -28,7 +28,7 @@ export function fileWakeConfig(env: NodeJS.ProcessEnv = process.env): FileWakeCo
     dir: env.FILEWAKE_DIR, ext,
     intervalMs: integer('FILEWAKE_INTERVAL_MS', 5_000, 1_000, 86_400_000),
     maxChars: integer('FILEWAKE_MAX_CHARS', 4_000, 1, 1_000_000),
-    prefix: env.FILEWAKE_PREFIX ?? '',
+    prefix: env.FILEWAKE_PREFIX ?? '[filewake {name}] ',
   };
 }
 

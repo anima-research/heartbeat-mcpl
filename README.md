@@ -116,7 +116,7 @@ discard a successfully resolved parent directory.
 | `FILEWAKE_EXT` | empty | Optional case-sensitive suffix such as `.txt` or `.alert`; a dot followed by letters, digits, `_` or `-`. Empty matches all eligible files. |
 | `FILEWAKE_INTERVAL_MS` | `5000` | Integer milliseconds, `1000`–`86400000`, between completed polls. |
 | `FILEWAKE_MAX_CHARS` | `4000` | Integer Unicode code points of file text, `1`–`1000000`; the prefix is added afterward. |
-| `FILEWAKE_PREFIX` | empty | Literal text prepended to each file; every `{name}` is replaced by its basename. For example, `[filewake {name}] `. |
+| `FILEWAKE_PREFIX` | `[filewake {name}] ` | Literal text prepended to each file; every `{name}` is replaced by its basename. The default attributes each wake to its file; set it explicitly empty to send the bare text. |
 
 Only regular files directly in the directory are considered, in sorted name
 order. Symlinks, subdirectories and dotfiles are ignored; no suffixes are
@@ -132,8 +132,8 @@ bytes per configured character plus three bytes for a possible leading BOM,
 even for huge files. Text is decoded as UTF-8 with replacement characters for
 invalid bytes; a leading UTF-8 BOM is stripped before truncating without
 splitting Unicode code points. No timestamp, truncation marker or other text
-is added by default. Empty files are sent too; a host that refuses empty text
-will leave them waiting unless a nonempty prefix is configured.
+is added besides the prefix. Empty files are sent too (as the prefix alone);
+with an empty prefix, a host that refuses empty text will leave them waiting.
 
 Each wake uses the existing `heartbeat` feature set and push path, with
 `origin.source: "filewake"`, `origin.file` containing the basename, and the
@@ -170,7 +170,13 @@ A directory/poll error is logged as `filewake poll failed: <error>`.
 Files detected as replaced or changed while a push is pending are kept;
 read, directory and removal errors are logged and retried. Delivery is not
 exactly-once: a timeout, crash after acceptance, failed removal or changed
-file can result in another delivery. Keep this directory separate from the
+file can result in another delivery.
+
+Known limit: there is no backoff. A file the host always refuses, or one that
+stays unreadable, is retried every poll indefinitely (an unreadable file logs
+its error each time); removing the file stops this.
+
+Keep this directory separate from the
 server's config and reminders files, and writable only by trusted producers:
 its contents become agent input, and accepted files are deleted.
 

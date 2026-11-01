@@ -34,8 +34,9 @@ function watcher(t: TestContext, settings: FileWakeConfig, push: (text: string, 
 test('filewake is off unless its directory is set; defaults and explicit settings are validated', () => {
   assert.equal(fileWakeConfig({ FILEWAKE_EXT: 'bad', FILEWAKE_INTERVAL_MS: 'bad' }), undefined);
   assert.deepEqual(fileWakeConfig({ FILEWAKE_DIR: 'inbox' }), {
-    dir: 'inbox', ext: '', intervalMs: 5000, maxChars: 4000, prefix: '',
+    dir: 'inbox', ext: '', intervalMs: 5000, maxChars: 4000, prefix: '[filewake {name}] ',
   });
+  assert.equal(fileWakeConfig({ FILEWAKE_DIR: 'inbox', FILEWAKE_PREFIX: '' })?.prefix, '');
   assert.deepEqual(fileWakeConfig({ FILEWAKE_DIR: 'inbox', FILEWAKE_EXT: '.alert', FILEWAKE_INTERVAL_MS: '1000',
     FILEWAKE_MAX_CHARS: '8000', FILEWAKE_PREFIX: '[filewake {name}] ' }), {
     dir: 'inbox', ext: '.alert', intervalMs: 1000, maxChars: 8000, prefix: '[filewake {name}] ',
@@ -52,6 +53,18 @@ test('filewake is off unless its directory is set; defaults and explicit setting
   for (const value of ['999', '86400001']) assert.throws(() => fileWakeConfig({ FILEWAKE_DIR: 'inbox', FILEWAKE_INTERVAL_MS: value }), /FILEWAKE_INTERVAL_MS/);
   assert.throws(() => fileWakeConfig({ FILEWAKE_DIR: 'inbox', FILEWAKE_MAX_CHARS: '1000001' }), /FILEWAKE_MAX_CHARS/);
   assert.equal(fileWakeConfig({ FILEWAKE_DIR: 'inbox', FILEWAKE_INTERVAL_MS: '86400000', FILEWAKE_MAX_CHARS: '1000000' })?.maxChars, 1000000);
+});
+
+test('file wakes are attributed by default; an explicitly empty prefix sends the bare text', async (t) => {
+  for (const [env, expected] of [[{}, '[filewake note.txt] Alice: hi'], [{ FILEWAKE_PREFIX: '' }, 'Alice: hi']] as const) {
+    const dir = directory(t);
+    writeFileSync(join(dir, 'note.txt'), 'Alice: hi');
+    const seen: string[] = [];
+    const { wake, logs } = watcher(t, fileWakeConfig({ FILEWAKE_DIR: dir, ...env })!, async (text) => { seen.push(text); return true; });
+    wake.start();
+    await until(() => logs.length === 1, () => logs.join('\n'));
+    assert.deepEqual(seen, [expected]);
+  }
 });
 
 test('the directory is created at startup; a file or symlink in its place is a clear startup error', (t) => {
@@ -78,7 +91,7 @@ test('only direct regular, non-hidden files are pushed, in name order, with no r
   assert.equal(fifo.status, 0, String(fifo.stderr));
   const seen: string[] = [];
   const { wake, logs } = watcher(t, config(dir), async (text, name) => {
-    assert.equal(text, `body ${name}`);
+    assert.equal(text, `[filewake ${name}] body ${name}`);
     assert.ok(existsSync(join(dir, name)), 'the file exists until accepted');
     seen.push(name);
     return true;
@@ -251,7 +264,7 @@ test('filewake uses server policy and accepted/refused/failed push outcomes, ind
   assert.deepEqual(h.pushes[0].tags, [TAGS.file]);
   assert.ok(featureSetDecl.tagOntology?.tags?.[TAGS.file], 'the file tag is described in the ontology');
   assert.equal(h.pushes[0].featureSet, 'heartbeat');
-  assert.deepEqual(h.pushes[0].payload, { content: [{ type: 'text', text: 'wake text' }] });
+  assert.deepEqual(h.pushes[0].payload, { content: [{ type: 'text', text: '[filewake note.txt] wake text' }] });
   assert.equal(new Set(h.pushes.map((p) => p.eventId)).size, 3);
   writeFileSync(join(dir, 'held.txt'), 'held');
   const degraded = await h.request('featureSets/update', { ...POLICY, effectiveCapabilities: ['tools'] }) as { mode?: unknown };
@@ -613,7 +626,9 @@ test('the state guard compares both dev and ino for directory aliases that realp
   const inboxStat = original(inbox);
   const aliasStat = original(state);
   // Model a bind mount without requiring mount privileges in the test suite.
-  const mocked = t.mock.method(fs, 'statSync', (path: fs.PathLike) => path === state ? aliasStat : original(path));
+  // The guard stats canonical paths, which differ from these when tmpdir is a symlink.
+  const canonicalState = fs.realpathSync(state);
+  const mocked = t.mock.method(fs, 'statSync', (path: fs.PathLike) => path === canonicalState ? aliasStat : original(path));
   syncBuiltinESMExports();
   try {
     const construct = () => new FileWake(config(inbox), async () => true, () => {},
