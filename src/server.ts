@@ -102,7 +102,7 @@ export const featureSetDecl: FeatureSetDeclaration05 = {
     suggestedTreatment: [
       { tagsAny: [TAGS.reminder], behavior: 'immediate', rationale: 'You set this reminder to wake you at this time. Without this, it waits unread until something else wakes you, so it reaches you late, or not at all.' },
       { tagsAny: [TAGS.tick], behavior: 'immediate', rationale: 'Your own check-in, on the interval you chose. Without this, you check in only when something else wakes you; to be woken less often, lengthen the interval or pause it with heartbeat_configure instead.' },
-      { tagsAny: [TAGS.file], behavior: 'immediate', rationale: 'Someone put this file in the watched directory for you, and it is removed once delivered. Without this, it waits unread until something else wakes you, so it reaches you late, or not at all.' },
+      { tagsAny: [TAGS.file], behavior: 'immediate', rationale: 'Someone put this file in the watched directory for you, and it is removed once delivered unless it changed meanwhile or could not be removed, in which case it can arrive again. Without this, it waits unread until something else wakes you, so it reaches you late, or not at all.' },
     ],
     open: true,
   },

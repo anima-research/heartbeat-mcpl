@@ -164,7 +164,10 @@ test('refusals and throws keep each file for the next poll without blocking late
   assert.ok(existsSync(join(dir, 'a')));
   assert.ok(existsSync(join(dir, 'b')));
   assert.ok(!existsSync(join(dir, 'c')));
-  assert.match(logs.join('\n'), /NOT pushed \(will retry\)/);
+  assert.deepEqual(logs.slice(0, 2), [
+    'filewake "a": NOT pushed (refused or not sent); file left in place',
+    'filewake "b": NOT pushed; file left in place: transport failed',
+  ]);
   assert.ok(logs.every((line) => !line.includes('private content')));
   retry = true;
   t.mock.timers.tick(4999);
@@ -198,7 +201,7 @@ test('a file replaced or edited while its push is pending is not deleted', async
   await until(() => logs.length === 3, () => logs.join('\n'));
   assert.equal(readFileSync(join(dir, 'a'), 'utf8'), 'replacement');
   assert.equal(readFileSync(join(dir, 'b'), 'utf8'), 'edited contents');
-  assert.ok(logs.every((line) => line.endsWith('pushed; file changed, kept for retry')));
+  assert.ok(logs.every((line) => line.endsWith('pushed; file changed, not removed')));
 });
 
 test('an unreadable poll is logged and retried; stopping waits for an outstanding push but starts no later file', async (t) => {
@@ -329,7 +332,7 @@ test('an unanswered filewake push times out, keeps the file, and retries on the 
   await h.advance(5000);
   await h.pushCount(1);
   await h.advance(30_000);
-  await h.logged('filewake "unanswered": NOT pushed (will retry)');
+  await h.logged('filewake "unanswered": push unanswered (timed out); delivery unknown, so a retry may deliver it twice; file left in place');
   assert.match(h.stderr(), /push failed \(filewake\):.*whether it was delivered is unknown, and a retry may deliver it twice/);
   assert.ok(existsSync(join(dir, 'unanswered')));
   assert.equal(h.pushes.length, 1);
@@ -337,8 +340,8 @@ test('an unanswered filewake push times out, keeps the file, and retries on the 
   await h.pushCount(2);
   await h.advance(30_000);
   await turns();
-  assert.equal((h.stderr().match(/may deliver it twice/g) ?? []).length, 2, 'every timeout warns about duplicate delivery');
-  assert.equal((h.stderr().match(/filewake "unanswered": NOT pushed/g) ?? []).length, 1, 'timeout summaries remain bounded');
+  assert.equal((h.stderr().match(/push failed \(filewake\):.*may deliver it twice/g) ?? []).length, 2, 'every timeout warns about duplicate delivery');
+  assert.equal((h.stderr().match(/filewake "unanswered": push unanswered/g) ?? []).length, 1, 'timeout summaries remain bounded');
   assert.ok(existsSync(join(dir, 'unanswered')));
   await h.advance(5000);
   await h.pushCount(3);
@@ -373,7 +376,7 @@ test('a queued file replaced by a symlink is not followed, and its read error do
   wake.start();
   await until(() => logs.length === 3, () => logs.join('\n'));
   assert.deepEqual(seen, ['a', 'c']);
-  assert.match(logs[1], /filewake "b": NOT pushed \(will retry\)/);
+  assert.equal(logs[1], 'filewake "b": NOT pushed; now a symlink, so later scans skip it');
   assert.equal(readFileSync(join(dir, '.target'), 'utf8'), 'must not be delivered');
 });
 
@@ -409,7 +412,7 @@ test('a queued file replaced by a FIFO is logged as non-regular without blocking
   wake.start();
   await until(() => logs.length === 3, () => logs.join('\n'));
   assert.deepEqual(seen, ['a', 'c']);
-  assert.equal(logs[1], 'filewake "b": NOT pushed (will retry): not a regular file');
+  assert.equal(logs[1], 'filewake "b": NOT pushed; no longer a regular file, so later scans skip it');
   assert.ok(existsSync(join(dir, 'b')));
 });
 
@@ -433,6 +436,34 @@ test('a file already gone after acceptance is logged as pushed and already remov
   await turns();
   assert.equal(pushes, 1);
   assert.equal(logs.length, 1);
+});
+
+test('per-file lines do not promise a retry once the watcher has stopped, and a file gone before its push is not retried', async (t) => {
+  for (const failure of [false, 'timeout', 'transport'] as const) {
+    const dir = directory(t);
+    writeFileSync(join(dir, 'note'), 'text');
+    const logs: string[] = [];
+    let answer!: (outcome: boolean | FileWakeFailure) => void;
+    const wake = new FileWake(config(dir), () => new Promise((resolve) => { answer = resolve; }), (...a) => logs.push(a.join(' ')));
+    wake.start();
+    await until(() => answer !== undefined, () => 'no push');
+    const stopping = wake.stop();
+    answer(failure);
+    await stopping;
+    assert.equal(logs.length, 1);
+    assert.match(logs[0], /; file kept, but filewake has stopped, so it is not retried until it restarts$/);
+    assert.doesNotMatch(logs[0], /will retry/);
+    assert.ok(existsSync(join(dir, 'note')));
+  }
+  const dir = directory(t);
+  for (const name of ['a', 'b']) writeFileSync(join(dir, name), name);
+  const { wake, logs } = watcher(t, config(dir), async (_text, name) => {
+    if (name === 'a') rmSync(join(dir, 'b'));
+    return true;
+  });
+  wake.start();
+  await until(() => logs.length === 2, () => logs.join('\n'));
+  assert.deepEqual(logs, ['filewake "a": pushed', 'filewake "b": NOT pushed; already removed']);
 });
 
 test('startup protects both persisted state directories, including missing files and path aliases', (t) => {
@@ -663,6 +694,11 @@ test('failure summaries dedup by basename and outcome class and reset after abse
     await turns();
   }
   assert.equal(logs.length, 3, 'one summary per class, not one per basename');
+  assert.deepEqual(logs, [
+    'filewake "note": NOT pushed (refused or not sent); file left in place',
+    'filewake "note": push failed in transport; delivery unknown, so a retry may deliver it twice; file left in place',
+    'filewake "note": push unanswered (timed out); delivery unknown, so a retry may deliver it twice; file left in place',
+  ], 'each line says what is known about delivery for its outcome class');
   rmSync(path);
   wake.retry();
   await turns();
@@ -689,19 +725,19 @@ test('a refusal followed by transport failures logs the new outcome and every tr
   const h = await serverInProcess(t, () => refuse
     ? { result: { accepted: false, reason: 'private refusal' } }
     : { error: [-32000, 'transport exploded: private body\nprivate error detail'] }, { fileWake: config(dir) });
-  await h.logged('filewake "note": NOT pushed (will retry)');
+  await h.logged('filewake "note": NOT pushed (refused or not sent); file left in place');
   const refusedLog = h.stderr();
   await h.advance(5000);
   assert.equal(h.stderr(), refusedLog, 'repeated host refusal stays quiet');
   refuse = false;
   await h.advance(5000);
   await h.logged('push failed (filewake): the push failed (RpcError, code -32000); error message omitted');
-  await turns();
-  assert.equal((h.stderr().match(/filewake "note": NOT pushed/g) ?? []).length, 2);
+  await h.logged('filewake "note": push failed in transport; delivery unknown, so a retry may deliver it twice; file left in place');
+  assert.equal((h.stderr().match(/filewake "note": /g) ?? []).length, 2);
   await h.advance(5000);
   await turns();
   assert.equal((h.stderr().match(/push failed \(filewake\): the push failed \(RpcError, code -32000\); error message omitted/g) ?? []).length, 2);
-  assert.equal((h.stderr().match(/filewake "note": NOT pushed/g) ?? []).length, 2);
+  assert.equal((h.stderr().match(/filewake "note": /g) ?? []).length, 2);
   assert.doesNotMatch(h.stderr(), /private body|private refusal|transport exploded|private error detail/);
 });
 

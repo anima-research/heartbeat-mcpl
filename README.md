@@ -150,24 +150,38 @@ Filewake logs filenames, not file text. Per-file messages start with
 `filewake "<name>":` and use these forms:
 
 - `pushed` — accepted and removed.
-- `NOT pushed (will retry)` — refused or failed push; logged once per queued
-  basename and outcome class (refused, transport failure, timeout) until success
-  or a scan sees that basename absent. Retries continue each poll without
-  logging host refusal text or host responses. Transport errors and
-  timeouts are always logged separately as `push failed (filewake): <error>`,
-  using the error class/code without host error-message text or data. Timeouts
-  retain the server-authored warning that a retry may deliver the file twice.
-- `NOT pushed (will retry): <error>` — could not read a file; this includes
-  `not a regular file` if an entry changed type after the directory scan.
-- `pushed; file changed, kept for retry` — accepted, but the file changed.
+- `NOT pushed (refused or not sent); file left in place` — the host
+  refused the push, or it was never sent; known not delivered.
+- `push unanswered (timed out); delivery unknown, so a retry may deliver it
+  twice; file left in place` — no answer within 30 seconds.
+- `push failed in transport; delivery unknown, so a retry may deliver it twice;
+  file left in place` — the request failed without an answer.
+
+  These three are logged once per queued basename and outcome class until
+  success or a scan sees that basename absent. Later polls push the file
+  again without logging host refusal text or host responses. Transport errors
+  and timeouts are also logged as `push failed (filewake): <error>`, using the
+  error class/code without host error-message text or data. If filewake has
+  stopped (for example, the host disconnected) by the time the outcome
+  arrives, `file left in place` reads `file kept, but filewake has stopped, so
+  it is not retried until it restarts`. "Left in place" says the watcher did
+  not remove the file; it does not check that the file still exists.
+- `NOT pushed; file left in place: <error>` — could not read a file.
+- `NOT pushed; already removed` — the file was gone when opened, before its
+  push.
+- `NOT pushed; no longer a regular file, so later scans skip it` and
+  `NOT pushed; now a symlink, so later scans skip it` — the entry changed type
+  after the directory scan, detected before the push.
+- `pushed; file changed, not removed` — accepted, but the file changed (or was
+  replaced) meanwhile.
 - `pushed; already removed` — accepted, but the file was already gone.
-- `pushed, but not removed (will retry): <error>` — accepted, but checking or
-  removing the file failed.
+- `pushed, but not removed; file left in place: <error>` — accepted, but
+  checking or removing the file failed.
 
 A blocked state is logged as `filewake blocked: <reason>`, not once per file.
 A directory/poll error is logged as `filewake poll failed: <error>`.
 
-Files detected as replaced or changed while a push is pending are kept;
+Files detected as replaced or changed while a push is pending are not removed;
 read, directory and removal errors are logged and retried. Delivery is not
 exactly-once: a timeout, crash after acceptance, failed removal or changed
 file can result in another delivery.

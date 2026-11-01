@@ -59,6 +59,14 @@ function canonicalPath(path: string): string {
 
 export type FileWakeFailure = 'refused' | 'transport' | 'timeout';
 
+// What is known about delivery for each failed outcome. Only a refusal (or a push
+// that was never sent) is known not to have been delivered.
+const FAILURE_TEXT: Record<FileWakeFailure, string> = {
+  refused: 'NOT pushed (refused or not sent)',
+  timeout: 'push unanswered (timed out); delivery unknown, so a retry may deliver it twice',
+  transport: 'push failed in transport; delivery unknown, so a retry may deliver it twice',
+};
+
 export class FileWake {
   private stopped = true;
   private running = false;
@@ -147,6 +155,11 @@ export class FileWake {
     });
   }
 
+  /** The file stays in place; do not promise a later attempt. */
+  private kept(): string {
+    return this.stopped ? 'kept, but filewake has stopped, so it is not retried until it restarts' : 'left in place';
+  }
+
   private deliveryBlocked(): boolean {
     const reason = this.options.blocked?.() ?? null;
     if (reason !== null && reason !== this.blockedReason) this.log(`filewake blocked: ${reason}`);
@@ -176,7 +189,8 @@ export class FileWake {
         try {
           before = fstatSync(fd);
           if (!before.isFile()) {
-            this.log(`${label}: NOT pushed (will retry): not a regular file`);
+            // Scans list only regular files, so this entry is skipped from now on.
+            this.log(`${label}: NOT pushed; no longer a regular file, so later scans skip it`);
             continue;
           }
           // A Unicode code point occupies at most four UTF-8 bytes. Never read the
@@ -200,7 +214,7 @@ export class FileWake {
         if (outcome !== true) {
           const failure = outcome === false ? 'refused' : outcome;
           const logged = this.refusalLogged.get(name) ?? new Set<FileWakeFailure>();
-          if (!logged.has(failure)) this.log(`${label}: NOT pushed (will retry)`);
+          if (!logged.has(failure)) this.log(`${label}: ${FAILURE_TEXT[failure]}; file ${this.kept()}`);
           logged.add(failure);
           this.refusalLogged.set(name, logged);
           continue;
@@ -208,16 +222,21 @@ export class FileWake {
         this.refusalLogged.delete(name);
         // A producer may have replaced this name while the host was answering.
         if (!unchanged(before, lstatSync(path))) {
-          this.log(`${label}: pushed; file changed, kept for retry`);
+          this.log(`${label}: pushed; file changed, not removed`);
           continue;
         }
         unlinkSync(path);
         this.log(`${label}: pushed`);
       } catch (e) {
-        if (accepted && (e as NodeJS.ErrnoException).code === 'ENOENT') {
+        const code = (e as NodeJS.ErrnoException).code;
+        if (accepted && code === 'ENOENT') {
           this.log(`${label}: pushed; already removed`);
+        } else if (!accepted && code === 'ENOENT') {
+          this.log(`${label}: NOT pushed; already removed`);
+        } else if (!accepted && code === 'ELOOP') {
+          this.log(`${label}: NOT pushed; now a symlink, so later scans skip it`);
         } else {
-          this.log(`${label}: ${accepted ? 'pushed, but not removed' : 'NOT pushed'} (will retry):`, (e as Error).message);
+          this.log(`${label}: ${accepted ? 'pushed, but not removed' : 'NOT pushed'}; file ${this.kept()}:`, (e as Error).message);
         }
       }
     }
