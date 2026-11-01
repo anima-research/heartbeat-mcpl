@@ -132,7 +132,10 @@ bytes per configured character plus three bytes for a possible leading BOM,
 even for huge files. Text is decoded as UTF-8 with replacement characters for
 invalid bytes; a leading UTF-8 BOM is stripped before truncating without
 splitting Unicode code points. No timestamp, truncation marker or other text
-is added besides the prefix. Empty files are sent too (as the prefix alone);
+is added besides the prefix. Known limit: a file longer than
+`FILEWAKE_MAX_CHARS` is pushed truncated and, once accepted, removed, so the
+rest of its text is lost; producers that need it must keep their own copy or
+stay under the limit. Empty files are sent too (as the prefix alone);
 with an empty prefix, a host that refuses empty text will leave them waiting.
 
 Each wake uses the existing `heartbeat` feature set and push path, with
