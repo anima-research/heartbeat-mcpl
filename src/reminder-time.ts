@@ -57,9 +57,14 @@ export function parseReminderTime(atIso: string, timeZone: string): number {
   }
   const outOfRange = new Error(`"atIso" ${shown}${readIn ? `${readIn},` : ''} is outside the times a reminder can hold, `
     + `${FIRST_REMINDER_TIME} to ${LAST_REMINDER_TIME}. Give a time inside that range.`);
-  // Date.parse reads 24:00 as the start of the next day.
-  const wall = Date.parse(`${calendarDate}T${parts[4] ?? '00'}:${parts[5] ?? '00'}:${parts[6] ?? '00'}.${(parts[7] ?? '0').slice(0, 3).padEnd(3, '0')}Z`);
-  if (!Number.isFinite(Date.parse(`${calendarDate}T00:00:00Z`)) || !Number.isFinite(wall)) throw outOfRange;
+  const dayStart = Date.parse(`${calendarDate}T00:00:00Z`);
+  if (!Number.isFinite(dayStart)) throw outOfRange;
+  // Compute wall ms from dayStart rather than Date.parse on the full timestamp so
+  // positive-offset times on +275760-09-13 whose UTC instant is <= MAX_DATE_MS
+  // do not overflow Date.parse before the offset is subtracted.
+  const wall = dayStart
+    + (+(parts[4] ?? 0) * 3600 + +(parts[5] ?? 0) * 60 + +(parts[6] ?? 0)) * 1000
+    + +(parts[7] ?? '0').slice(0, 3).padEnd(3, '0');
 
   if (givenOffset !== null) {
     const instant = wall - givenOffset;
@@ -82,8 +87,8 @@ export function parseReminderTime(atIso: string, timeZone: string): number {
 
   // Around a clock change a wall time has no instant (a gap) or two (a fold).
   const offsets = new Map<number, string>();
-  for (const delta of [-DAY_MS, DAY_MS]) {
-    const sample = Math.abs(wall + delta) <= MAX_DATE_MS ? wall + delta : wall;
+  for (const delta of [-DAY_MS, 0, DAY_MS]) {
+    const sample = Math.max(-MAX_DATE_MS, Math.min(MAX_DATE_MS, wall + delta));
     const offset = offsetAt(sample);
     offsets.set(offset.ms, offset.label);
   }

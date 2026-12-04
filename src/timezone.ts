@@ -25,12 +25,20 @@ export function formatAgentDateTime(value: Date | number, timeZone = resolveAgen
   const date = value instanceof Date ? value : new Date(value);
   const parts = new Intl.DateTimeFormat('en-CA', {
     timeZone,
+    era: 'short',
     year: 'numeric', month: '2-digit', day: '2-digit',
     hour: '2-digit', minute: '2-digit', second: '2-digit',
     hourCycle: 'h23', timeZoneName: 'longOffset',
   }).formatToParts(date);
   const get = (type: Intl.DateTimeFormatPartTypes) => parts.find((part) => part.type === type)?.value ?? '';
+  const rawYear = Number(get('year'));
+  const isoYear = get('era').startsWith('B') ? 1 - rawYear : rawYear;
+  const year = isoYear < 0
+    ? `-${String(-isoYear).padStart(6, '0')}`
+    : isoYear > 9999
+      ? `+${String(isoYear).padStart(6, '0')}`
+      : String(isoYear).padStart(4, '0');
   const rawOffset = get('timeZoneName');
   const offset = rawOffset === 'GMT' ? '+00:00' : rawOffset.replace('GMT', '');
-  return `${get('year')}-${get('month')}-${get('day')}T${get('hour')}:${get('minute')}:${get('second')}${offset} [${timeZone}]`;
+  return `${year}-${get('month')}-${get('day')}T${get('hour')}:${get('minute')}:${get('second')}${offset} [${timeZone}]`;
 }
