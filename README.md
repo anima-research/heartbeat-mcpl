@@ -95,6 +95,113 @@ crashes, fires again at the next start. If the host had in fact taken such a
 push, or took one but answered after 30 s, the agent hears that reminder a
 second time when it is sent again.
 
+## Filewake (opt-in)
+
+Set `FILEWAKE_DIR` to deliver text files as wakes. The directory is created at
+startup if missing. With this variable unset, filewake is entirely off and
+its other settings are ignored. Invalid enabled settings fail startup with
+the setting named. Startup also rejects an inbox that is the directory of
+the config or reminders file (including path/symlink aliases), regardless of
+the suffix filter, to protect persisted state and recovery copies. Use a
+separate inbox; a dedicated child directory is fine.
+Existing directories are also compared by device/inode identity (including
+bind-mount aliases). If a protected state path cannot be resolved, startup
+warns and falls back to lexical path comparison, still rejecting a collision.
+Each candidate is checked independently: an unresolved state file does not
+discard a successfully resolved parent directory.
+
+| Environment variable | Default | Meaning |
+| --- | --- | --- |
+| `FILEWAKE_DIR` | unset (off) | Nonblank directory path; relative paths use the process working directory. A symlink directory is not supported. |
+| `FILEWAKE_EXT` | empty | Optional case-sensitive suffix such as `.txt` or `.alert`; a dot followed by letters, digits, `_` or `-`. Empty matches all eligible files. |
+| `FILEWAKE_INTERVAL_MS` | `5000` | Integer milliseconds, `1000`–`86400000`, between completed polls. |
+| `FILEWAKE_MAX_CHARS` | `4000` | Integer Unicode code points of file text, `1`–`1000000`; the prefix is added afterward. |
+| `FILEWAKE_PREFIX` | `[filewake {name}] ` | Literal text prepended to each file; every `{name}` is replaced by its basename. The default attributes each wake to its file; set it explicitly empty to send the bare text. |
+
+Only regular files directly in the directory are considered, in sorted name
+order. Symlinks, subdirectories and dotfiles are ignored; no suffixes are
+reserved, so `.tmp` files are eligible too. Use a dedicated, trusted directory
+with one server consuming it. Producers should write a
+hidden temporary file there, close it, then rename it to a unique final name;
+do not modify or reuse published names. Files already present at startup
+are also delivered.
+
+The first poll runs after protocol initialization. Files are read and pushed
+one at a time, and polls never overlap. Reads are bounded to at most four
+bytes per configured character plus three bytes for a possible leading BOM,
+even for huge files. Text is decoded as UTF-8 with replacement characters for
+invalid bytes; a leading UTF-8 BOM is stripped before truncating without
+splitting Unicode code points. No timestamp, truncation marker or other text
+is added besides the prefix. Known limit: a file longer than
+`FILEWAKE_MAX_CHARS` is pushed truncated and, once accepted, removed, so the
+rest of its text is lost; producers that need it must keep their own copy or
+stay under the limit. Empty files are sent too (as the prefix alone);
+with an empty prefix, a host that refuses empty text will leave them waiting.
+
+Each wake uses the existing `heartbeat` feature set and push path, with
+`origin.source: "filewake"`, `origin.file` containing the basename, and the
+`heartbeat:file` tag (see [Tags](#tags)). The host must grant wakes as described below; heartbeat pause and silent mode do
+not affect filewake. Each file is removed only after the host accepts its
+push. Blocked, refused, failed or unanswered pushes keep the file for the
+next poll, with at most one attempt per file per poll. While policy blocks
+delivery, scans are skipped and a blocked-state message is logged only when
+the reason changes. Policy updates request an immediate, coalesced scan,
+without overlapping a pending push or waiting for the poll interval. A push
+waits at most 30 seconds for an answer. Polling stops on disconnect.
+
+Filewake logs filenames, not file text. Per-file messages start with
+`filewake "<name>":` and use these forms:
+
+- `pushed` — accepted and removed.
+- `NOT pushed (refused or not sent); file left in place` — the host
+  refused the push (`accepted: false` or a JSON-RPC error answer), or it was
+  never sent; known not delivered.
+- `push unanswered (timed out); delivery unknown, so a retry may deliver it
+  twice; file left in place` — no answer within 30 seconds.
+- `push failed in transport; delivery unknown, so a retry may deliver it twice;
+  file left in place` — the request failed without any answer, for example
+  because the connection closed.
+
+  These three are logged once per queued basename and outcome class until
+  success or a scan sees that basename absent. Later polls push the file
+  again without logging host refusal text or host responses. Every error
+  answer, transport error and timeout is also logged as `push failed
+  (filewake): <diagnostic>`: for a timeout, `the host didn't answer within
+  30 s, so whether it was delivered is unknown, and a retry may deliver it
+  twice`; otherwise `the push failed (<error class>[, code <code>]); error
+  message omitted`, without host error-message text or data. If filewake has
+  stopped (for example, the host disconnected) by the time the outcome
+  arrives, `file left in place` reads `file kept, but filewake has stopped, so
+  it is not retried until it restarts`. "Left in place" says the watcher did
+  not remove the file; it does not check that the file still exists.
+- `NOT pushed; file left in place: <error>` — could not read a file.
+- `NOT pushed; already removed` — the file was gone when opened, before its
+  push.
+- `NOT pushed; no longer a regular file, so later scans skip it` and
+  `NOT pushed; now a symlink, so later scans skip it` — the entry changed type
+  after the directory scan, detected before the push.
+- `pushed; file changed, not removed` — accepted, but the file changed (or was
+  replaced) meanwhile.
+- `pushed; already removed` — accepted, but the file was already gone.
+- `pushed, but not removed; file left in place: <error>` — accepted, but
+  checking or removing the file failed.
+
+A blocked state is logged as `filewake blocked: <reason>`, not once per file.
+A directory/poll error is logged as `filewake poll failed: <error>`.
+
+Files detected as replaced or changed while a push is pending are not removed;
+read, directory and removal errors are logged and retried. Delivery is not
+exactly-once: a timeout, crash after acceptance, failed removal or changed
+file can result in another delivery.
+
+Known limit: there is no backoff. A file the host always refuses, or one that
+stays unreadable, is retried every poll indefinitely (an unreadable file logs
+its error each time); removing the file stops this.
+
+Keep this directory separate from the
+server's config and reminders files, and writable only by trusted producers:
+its contents become agent input, and accepted files are deleted.
+
 ## Silent mode
 
 A silent tick is an empty `push/event` carrying the host's silent-heartbeat
@@ -156,9 +263,11 @@ The wake policy MUST come before any policy that would skip `mcpl:push-event`s
 
 Every wake carries [RFC-001](https://github.com/anima-research/mcpl/blob/main/RFC-001-event-tags.md)
 tags: `heartbeat:tick` on a heartbeat, with `heartbeat:silent` on a silent one, and
-`heartbeat:reminder` on a reminder, with `heartbeat:recurring` on a repeating one. The
+`heartbeat:reminder` on a reminder, with `heartbeat:recurring` on a repeating one, and
+`heartbeat:file` on a [filewake](#filewake-opt-in). The
 feature set declares them in a `tagOntology`, with suggested treatment: wake immediately on a
-reminder and on a tick, each rule with a rationale. A host offers the suggestions to its agent
+reminder, on a tick and on a file, each rule with a rationale. The ontology is the same
+whether or not filewake is enabled. A host offers the suggestions to its agent
 or operator and applies them only on acceptance (§5.2), so the wake policy above is still what
 makes wakes arrive on a host that hasn't asked.
 

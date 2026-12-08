@@ -1,4 +1,4 @@
-import { McplConnection, method } from '@animalabs/mcpl-core';
+import { ConnectionTimeoutError, McplConnection, RpcError, method } from '@animalabs/mcpl-core';
 import type {
   McplInitializeParams, PushEventParams, JsonRpcId,
 } from '@animalabs/mcpl-core';
@@ -7,6 +7,9 @@ import { createRequire } from 'node:module';
 import { formatAgentDateTime } from './timezone.js';
 import { sendSilentWithFallback } from './silent-delivery.js';
 import { sendPush } from './push.js';
+import type { PushOutcome } from './push.js';
+import { FileWake } from './filewake.js';
+import type { FileWakeConfig, FileWakeFailure } from './filewake.js';
 import { formatReminderText } from './reminder-text.js';
 import { FIRST_REMINDER_TIME, LAST_REMINDER_TIME, canHoldTime, parseReminderTime } from './reminder-time.js';
 import { callAt } from './timer.js';
@@ -77,6 +80,7 @@ export const TAGS = {
   silent: 'heartbeat:silent',
   reminder: 'heartbeat:reminder',
   recurring: 'heartbeat:recurring',
+  file: 'heartbeat:file',
 } as const;
 
 // uses names every capability this feature set exercises (SPEC §6.2, §6.4): it answers
@@ -93,10 +97,12 @@ export const featureSetDecl: FeatureSetDeclaration05 = {
       [TAGS.silent]: { desc: 'A silent tick (deliveryMode "silent"): an empty heartbeat:tick that a supporting host turns into private context instead of a message.', facet: 'content' },
       [TAGS.reminder]: { desc: 'A reminder you set with reminder_add came due; its message follows a header naming the reminder and the current time.', facet: 'lifecycle' },
       [TAGS.recurring]: { desc: 'The reminder repeats (with heartbeat:reminder).', facet: 'lifecycle' },
+      [TAGS.file]: { desc: 'A text file was dropped into the directory this server watches (only when its operator set FILEWAKE_DIR); its text follows, and origin.file names it.', facet: 'lifecycle' },
     },
     suggestedTreatment: [
       { tagsAny: [TAGS.reminder], behavior: 'immediate', rationale: 'You set this reminder to wake you at this time. Without this, it waits unread until something else wakes you, so it reaches you late, or not at all.' },
       { tagsAny: [TAGS.tick], behavior: 'immediate', rationale: 'Your own check-in, on the interval you chose. Without this, you check in only when something else wakes you; to be woken less often, lengthen the interval or pause it with heartbeat_configure instead.' },
+      { tagsAny: [TAGS.file], behavior: 'immediate', rationale: 'Someone put this file in the watched directory for you, and it is removed once the host accepts it, unless it changed meanwhile or could not be removed; if so, or if the acceptance was lost or timed out, it can arrive again. Without this, it waits unread until something else wakes you, so it reaches you late, or not at all.' },
     ],
     open: true,
   },
@@ -161,6 +167,7 @@ export interface HeartbeatServerOptions {
   remindersPath: string;
   timeZone: string;
   log?: (...a: unknown[]) => void;
+  fileWake?: FileWakeConfig;
 }
 
 export class HeartbeatServer {
@@ -169,6 +176,7 @@ export class HeartbeatServer {
   private readonly timeZone: string;
   private readonly log: (...a: unknown[]) => void;
   private readonly toolDefinitions: ToolDefinition[];
+  private readonly fileWake?: FileWake;
   private silentFallbackExplained = false;
   private configUnsaveable: Unsaveable | null = null;
   private remindersUnsaveable: Unsaveable | null = null;
@@ -197,6 +205,20 @@ export class HeartbeatServer {
     this.remindersPath = options.remindersPath;
     this.timeZone = options.timeZone;
     this.log = options.log ?? ((...a: unknown[]) => console.error('[heartbeat-mcpl]', ...a));
+    if (options.fileWake) {
+      this.fileWake = new FileWake(options.fileWake, (text, name) => new Promise<boolean | FileWakeFailure>((resolve) => {
+        const sent = this.emitPush(text, { source: 'filewake', file: name }, 'filewake', [TAGS.file], (refusal, outcome) => {
+          // An error answer is still an answer: the host did not take the wake.
+          resolve(!('error' in outcome) ? refusal === null ? true : 'refused'
+            : outcome.error instanceof ConnectionTimeoutError ? 'timeout'
+            : outcome.error instanceof RpcError ? 'refused' : 'transport');
+        }, false);
+        if (!sent) resolve(false);
+      }), this.log, {
+        protectedPaths: [this.configPath, this.remindersPath],
+        blocked: () => this.pushBlocked()?.log ?? null,
+      });
+    }
     this.toolDefinitions = toolDefinitionsIn(this.timeZone);
     this.config = this.loadConfig();
     this.reminders = this.loadReminders();
@@ -304,6 +326,7 @@ export class HeartbeatServer {
     this.reschedule();
     this.scheduleReminders();
     try {
+      this.fileWake?.start();
       while (!conn.isClosed) {
         const msg = await conn.nextMessage();
         if (msg.type === 'request') await this.handleRequest(msg.request as ReqMsg);
@@ -311,10 +334,12 @@ export class HeartbeatServer {
       }
     } catch (e) {
       if ((e as Error).name !== 'ConnectionClosedError') this.log('connection error:', e);
+    } finally {
+      this.cancelHeartbeat?.();
+      this.cancelReminderWake?.();
+      this.conn = null;
+      await this.fileWake?.stop();
     }
-    this.cancelHeartbeat?.();
-    this.cancelReminderWake?.();
-    this.conn = null;
   }
 
   private async handleInitialize(): Promise<void> {
@@ -375,6 +400,7 @@ export class HeartbeatServer {
       this.log(`featureSets/update rejected as malformed: ${parsed.error}; grant cleared`);
       conn.sendError(req.id, -32602, `Invalid featureSets/update: ${parsed.error}`);
       this.retryRefused();
+      this.fileWake?.retry();
       return;
     }
     this.grant = parsed.grant;
@@ -390,6 +416,7 @@ export class HeartbeatServer {
     for (const note of receipt.notes ?? []) this.log(`receipt note: ${note}`);
     conn.sendResponse(req.id, receipt);
     this.retryRefused();
+    this.fileWake?.retry();
   }
 
   private handleFeatureSetsUpdateNotification(notif: NotifMsg): void {
@@ -403,6 +430,7 @@ export class HeartbeatServer {
       + (this.policyReady ? '' : '; ready state NOT established — §6.7 requires a Request'));
     if (!this.requestSeen) this.notificationOnly = true;
     this.retryRefused();
+    this.fileWake?.retry();
     if (this.notificationOnly) {
       this.log('WARNING: initial policy has still not arrived as a Request. Per SPEC §5.3 every '
         + 'capability-dependent behavior stays unavailable, so NO heartbeat or reminder will be '
@@ -565,15 +593,21 @@ export class HeartbeatServer {
     else this.log('push response:', JSON.stringify(r));
   }
 
-  private emitPush(text: string, origin: Record<string, unknown>, kind: string, tags: string[], onSettled?: (refusal: string | null) => void): boolean {
+  private emitPush(text: string, origin: Record<string, unknown>, kind: string, tags: string[], onSettled?: (refusal: string | null, outcome: PushOutcome) => void, logOutcome = true): boolean {
     const conn = this.conn;
     if (!conn) return false;
     const blocked = this.pushBlocked();
-    if (blocked) { this.log(`suppressed ${kind} push/event — ${blocked.log}`); return false; }
+    if (blocked) { if (logOutcome) this.log(`suppressed ${kind} push/event — ${blocked.log}`); return false; }
     void sendPush(conn, this.pushParams(kind, origin, [{ type: 'text', text }], tags)).then((outcome) => {
-      if ('error' in outcome) this.log(`push failed (${kind}):`, outcome.error.message);
-      else this.logPushResult(outcome.result, kind);
-      onSettled?.(outcome.refusal);
+      // Failures must stay visible, but JSON-RPC error messages can contain
+      // host text too. Filewake logs only the class/code or our timeout warning.
+      if ('error' in outcome) {
+        const error = outcome.error;
+        const diagnostic = logOutcome ? error.message : error instanceof ConnectionTimeoutError ? outcome.refusal
+          : `the push failed (${error.name}${error instanceof RpcError ? `, code ${error.code}` : ''}); error message omitted`;
+        this.log(`push failed (${kind}):`, diagnostic);
+      } else if (logOutcome) this.logPushResult(outcome.result, kind);
+      onSettled?.(outcome.refusal, outcome);
     }).catch((e) => this.log(`handling the host's answer to a ${kind} push failed:`, e));
     return true;
   }
